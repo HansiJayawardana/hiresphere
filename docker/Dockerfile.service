@@ -1,0 +1,10 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt requirements-docker.txt /app/
+RUN pip install --no-cache-dir -r /app/requirements-docker.txt
+ARG SERVICE_DIR
+COPY shared /app/shared
+COPY ${SERVICE_DIR} /app/service
+ENV PYTHONPATH=/app/shared:/app/service
+WORKDIR /app/service
+CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "2", "--timeout", "120", "app:app"]

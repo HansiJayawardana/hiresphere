@@ -1,0 +1,132 @@
+# HireSphere — all microservices + API gateway
+# SQLite (default):  docker compose up --build
+# DynamoDB Local:   docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml up --build
+
+services:
+  user-service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: user-service
+    environment:
+      JWT_SECRET: hiresphere-dev-secret
+      USE_DYNAMODB: "false"
+      DATA_DIR: /data
+      PORT: "8000"
+    volumes:
+      - user-db:/data
+    ports: ["8001:8000"]
+
+  booking-service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: booking-service
+    environment:
+      JWT_SECRET: hiresphere-dev-secret
+      USER_SERVICE_URL: http://user-service:8000
+      INTERVIEW_SERVICE_URL: http://interview-service:8000
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      DATA_DIR: /data
+      PORT: "8000"
+    volumes:
+      - booking-db:/data
+    ports: ["8002:8000"]
+    depends_on: [user-service, notification-service]
+
+  interview-service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: interview-service
+    environment:
+      JWT_SECRET: hiresphere-dev-secret
+      USER_SERVICE_URL: http://user-service:8000
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      DATA_DIR: /data
+      PORT: "8000"
+    volumes:
+      - interview-db:/data
+    ports: ["8003:8000"]
+    depends_on: [user-service, notification-service]
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: notification-service
+    environment:
+      JWT_SECRET: hiresphere-dev-secret
+      USER_SERVICE_URL: http://user-service:8000
+      DATA_DIR: /data
+      PORT: "8000"
+    volumes:
+      - notification-db:/data
+    ports: ["8004:8000"]
+
+  submission-service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: submission-service
+    environment:
+      JWT_SECRET: hiresphere-dev-secret
+      DATA_DIR: /data
+      UPLOAD_DIR: /data/uploads
+      PORT: "8000"
+    volumes:
+      - submission-data:/data
+    ports: ["8005:8000"]
+
+  messaging-service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: messaging-service
+    environment:
+      JWT_SECRET: hiresphere-dev-secret
+      USER_SERVICE_URL: http://user-service:8000
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      DATA_DIR: /data
+      PORT: "8000"
+    volumes:
+      - messaging-db:/data
+    ports: ["8006:8000"]
+    depends_on: [user-service, notification-service]
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_DIR: api-gateway
+    environment:
+      USER_SERVICE_URL: http://user-service:8000
+      BOOKING_SERVICE_URL: http://booking-service:8000
+      INTERVIEW_SERVICE_URL: http://interview-service:8000
+      NOTIFICATION_SERVICE_URL: http://notification-service:8000
+      SUBMISSION_SERVICE_URL: http://submission-service:8000
+      MESSAGING_SERVICE_URL: http://messaging-service:8000
+      PORT: "8000"
+    ports: ["8080:8000"]
+    depends_on:
+      - user-service
+      - booking-service
+      - interview-service
+      - notification-service
+      - submission-service
+      - messaging-service
+
+volumes:
+  submission-data:
+  user-db:
+  booking-db:
+  interview-db:
+  notification-db:
+  messaging-db:

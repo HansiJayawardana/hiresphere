@@ -1,0 +1,384 @@
+"""
+booking-service — port 8002
+Availability, booking lifecycle (pending/accept/reject), packages, payment stub + circuit breaker.
+"""
+import os
+import sys
+import uuid
+import datetime
+import sqlite3
+import time
+import random
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared"))
+
+from flask import Flask, request, jsonify, g
+from flask_cors import CORS
+from auth import require_auth, require_role
+from circuit_breaker import CircuitBreaker, retry_with_backoff
+from config import INTERVIEW_SERVICE_URL
+from db import db_file
+from http_client import notify, get_user_email
+import requests
+
+app = Flask(__name__)
+CORS(app)
+DB = db_file(os.path.dirname(__file__), "bookings.db")
+
+payment_breaker = CircuitBreaker("stripe", failure_threshold=3, recovery_timeout=20.0)
+
+
+def get_db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+
+def init_db():
+    with get_db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS availability_slots (
+            id TEXT PRIMARY KEY, interviewer_id TEXT NOT NULL,
+            start_time TEXT NOT NULL, end_time TEXT NOT NULL,
+            is_booked INTEGER DEFAULT 0)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS bookings (
+            id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL,
+            interviewer_id TEXT NOT NULL, slot_id TEXT NOT NULL,
+            package_id TEXT,
+            status TEXT DEFAULT 'pending', payment_status TEXT DEFAULT 'unpaid',
+            payment_ref TEXT, amount_usd REAL DEFAULT 0.0,
+            notes TEXT DEFAULT '', created_at TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS packages (
+            id TEXT PRIMARY KEY, interviewer_id TEXT NOT NULL,
+            name TEXT NOT NULL, sessions_count INTEGER NOT NULL,
+            price_usd REAL NOT NULL, description TEXT DEFAULT '',
+            is_active INTEGER DEFAULT 1, created_at TEXT NOT NULL)""")
+        try:
+            c.execute("ALTER TABLE bookings ADD COLUMN package_id TEXT")
+        except sqlite3.OperationalError:
+            pass
+
+
+def row(r):
+    return dict(r) if r else None
+
+
+def stripe_charge(amount_usd):
+    if random.random() < 0.05:
+        raise ConnectionError("Stripe API unreachable (simulated outage)")
+    return {"id": f"pi_sim_{uuid.uuid4().hex[:16]}", "status": "succeeded"}
+
+
+def charge_payment(amount_usd):
+    def attempt():
+        return stripe_charge(amount_usd)
+
+    return payment_breaker.call(
+        lambda: retry_with_backoff(attempt, attempts=3),
+        fallback=None,
+    )
+
+
+def fire_booking_event(event, booking, extra=None):
+    payload = {
+        "booking_id": booking["id"],
+        "candidate_id": booking["candidate_id"],
+        "interviewer_id": booking["interviewer_id"],
+        "email": get_user_email(booking["candidate_id"]),
+        **(extra or {}),
+    }
+    notify(event, **payload)
+    interviewer_email = get_user_email(booking["interviewer_id"])
+    if interviewer_email and event == "BookingRequested":
+        notify(event, email=interviewer_email, **{k: v for k, v in payload.items() if k != "email"})
+
+
+@app.route("/health/live")
+def liveness():
+    return jsonify({"status": "ok", "service": "booking-service"})
+
+
+@app.route("/health/ready")
+def readiness():
+    try:
+        get_db().execute("SELECT 1")
+        return jsonify({"status": "ready", "circuit": payment_breaker.state.value})
+    except Exception as e:
+        return jsonify({"status": "not ready", "error": str(e)}), 503
+
+
+# ── Packages ──────────────────────────────────────────────────
+@app.route("/packages", methods=["POST"])
+@require_role("interviewer")
+def create_package():
+    data = request.get_json() or {}
+    pid = str(uuid.uuid4())
+    now = datetime.datetime.utcnow().isoformat()
+    with get_db() as c:
+        c.execute(
+            "INSERT INTO packages VALUES (?,?,?,?,?,?,?,?)",
+            (
+                pid,
+                g.user["sub"],
+                data.get("name", "Bundle"),
+                int(data.get("sessions_count", 3)),
+                float(data.get("price_usd", 0)),
+                data.get("description", ""),
+                1,
+                now,
+            ),
+        )
+        r = c.execute("SELECT * FROM packages WHERE id=?", (pid,)).fetchone()
+    return jsonify(row(r)), 201
+
+
+@app.route("/packages/<interviewer_id>", methods=["GET"])
+@require_auth
+def list_packages(interviewer_id):
+    with get_db() as c:
+        rows = c.execute(
+            "SELECT * FROM packages WHERE interviewer_id=? AND is_active=1",
+            (interviewer_id,),
+        ).fetchall()
+    return jsonify([row(r) for r in rows])
+
+
+@app.route("/packages/<package_id>/book", methods=["POST"])
+@require_role("candidate")
+def book_package(package_id):
+    with get_db() as c:
+        pkg = c.execute("SELECT * FROM packages WHERE id=? AND is_active=1", (package_id,)).fetchone()
+    if not pkg:
+        return jsonify({"error": "Package not found"}), 404
+    bid = str(uuid.uuid4())
+    now = datetime.datetime.utcnow().isoformat()
+    with get_db() as c:
+        c.execute(
+            "INSERT INTO bookings VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                bid,
+                g.user["sub"],
+                pkg["interviewer_id"],
+                "",
+                package_id,
+                "pending",
+                "unpaid",
+                None,
+                pkg["price_usd"],
+                f"Package: {pkg['name']} ({pkg['sessions_count']} sessions)",
+                now,
+            ),
+        )
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (bid,)).fetchone()
+    fire_booking_event("BookingRequested", row(b))
+    return jsonify(row(b)), 201
+
+
+# ── Availability ──────────────────────────────────────────────
+@app.route("/availability", methods=["POST"])
+@require_role("interviewer")
+def add_slot():
+    data = request.get_json() or {}
+    try:
+        start = datetime.datetime.fromisoformat(data["start_time"])
+        end = datetime.datetime.fromisoformat(data["end_time"])
+    except (KeyError, ValueError) as e:
+        return jsonify({"error": f"Invalid datetime: {e}"}), 400
+    if end <= start:
+        return jsonify({"error": "end_time must be after start_time"}), 400
+    sid = str(uuid.uuid4())
+    with get_db() as c:
+        c.execute(
+            "INSERT INTO availability_slots VALUES (?,?,?,?,0)",
+            (sid, g.user["sub"], start.isoformat(), end.isoformat()),
+        )
+        r = c.execute("SELECT * FROM availability_slots WHERE id=?", (sid,)).fetchone()
+    return jsonify(row(r)), 201
+
+
+@app.route("/availability/<interviewer_id>", methods=["GET"])
+@require_auth
+def get_slots(interviewer_id):
+    with get_db() as c:
+        rows = c.execute(
+            "SELECT * FROM availability_slots WHERE interviewer_id=? AND is_booked=0 ORDER BY start_time",
+            (interviewer_id,),
+        ).fetchall()
+    return jsonify([row(r) for r in rows])
+
+
+@app.route("/availability/<slot_id>", methods=["DELETE"])
+@require_role("interviewer")
+def delete_slot(slot_id):
+    with get_db() as c:
+        r = c.execute("SELECT * FROM availability_slots WHERE id=?", (slot_id,)).fetchone()
+        if not r or r["interviewer_id"] != g.user["sub"]:
+            return jsonify({"error": "Not found or access denied"}), 404
+        if r["is_booked"]:
+            return jsonify({"error": "Cannot delete a booked slot"}), 409
+        c.execute("DELETE FROM availability_slots WHERE id=?", (slot_id,))
+    return jsonify({"deleted": slot_id})
+
+
+# ── Bookings ──────────────────────────────────────────────────
+@app.route("/bookings", methods=["POST"])
+@require_role("candidate")
+def create_booking():
+    data = request.get_json() or {}
+    with get_db() as c:
+        slot = c.execute(
+            "SELECT * FROM availability_slots WHERE id=?", (data.get("slot_id", ""),)
+        ).fetchone()
+    if not slot:
+        return jsonify({"error": "Slot not found"}), 404
+    if slot["is_booked"]:
+        return jsonify({"error": "Slot already booked"}), 409
+    amount = float(data.get("amount_usd", 0.0))
+    bid = str(uuid.uuid4())
+    now = datetime.datetime.utcnow().isoformat()
+    with get_db() as c:
+        c.execute(
+            "INSERT INTO bookings VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                bid,
+                g.user["sub"],
+                slot["interviewer_id"],
+                slot["id"],
+                None,
+                "pending",
+                "unpaid",
+                None,
+                amount,
+                data.get("notes", ""),
+                now,
+            ),
+        )
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (bid,)).fetchone()
+    fire_booking_event("BookingRequested", row(b), start_time=slot["start_time"])
+    return jsonify(row(b)), 201
+
+
+@app.route("/bookings/<booking_id>/accept", methods=["POST"])
+@require_role("interviewer")
+def accept_booking(booking_id):
+    with get_db() as c:
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+    if not b or b["interviewer_id"] != g.user["sub"]:
+        return jsonify({"error": "Not found or access denied"}), 404
+    if b["status"] != "pending":
+        return jsonify({"error": f"Cannot accept booking in status {b['status']}"}), 409
+    try:
+        payment = charge_payment(float(b["amount_usd"]))
+        if payment is None:
+            return jsonify({"error": "Payment service unavailable (circuit open)"}), 503
+        pay_status, pay_ref = "paid", payment["id"]
+    except Exception as e:
+        return jsonify({"error": str(e)}), 503
+    with get_db() as c:
+        if b["slot_id"]:
+            c.execute("UPDATE availability_slots SET is_booked=1 WHERE id=?", (b["slot_id"],))
+        c.execute(
+            "UPDATE bookings SET status='confirmed',payment_status=?,payment_ref=? WHERE id=?",
+            (pay_status, pay_ref, booking_id),
+        )
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+        slot = None
+        if b["slot_id"]:
+            slot = c.execute("SELECT * FROM availability_slots WHERE id=?", (b["slot_id"],)).fetchone()
+    fire_booking_event("BookingConfirmed", row(b), start_time=slot["start_time"] if slot else "TBD")
+    try:
+        requests.post(
+            f"{INTERVIEW_SERVICE_URL}/internal/sessions/from-booking",
+            json={
+                "booking_id": booking_id,
+                "candidate_id": b["candidate_id"],
+                "interviewer_id": b["interviewer_id"],
+                "start_time": slot["start_time"] if slot else None,
+            },
+            timeout=3,
+        )
+    except Exception:
+        pass
+    return jsonify(row(b))
+
+
+@app.route("/bookings/<booking_id>/reject", methods=["POST"])
+@require_role("interviewer")
+def reject_booking(booking_id):
+    with get_db() as c:
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+        if not b or b["interviewer_id"] != g.user["sub"]:
+            return jsonify({"error": "Not found or access denied"}), 404
+        if b["status"] != "pending":
+            return jsonify({"error": f"Cannot reject booking in status {b['status']}"}), 409
+        c.execute("UPDATE bookings SET status='rejected' WHERE id=?", (booking_id,))
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+    fire_booking_event("BookingCancelled", row(b))
+    return jsonify(row(b))
+
+
+@app.route("/bookings", methods=["GET"])
+@require_auth
+def list_bookings():
+    uid, role = g.user["sub"], g.user["role"]
+    col = "candidate_id" if role == "candidate" else "interviewer_id"
+    with get_db() as c:
+        rows = c.execute(
+            f"SELECT * FROM bookings WHERE {col}=? ORDER BY created_at DESC", (uid,)
+        ).fetchall()
+    return jsonify([row(r) for r in rows])
+
+
+@app.route("/bookings/<booking_id>", methods=["GET"])
+@require_auth
+def get_booking(booking_id):
+    with get_db() as c:
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+    if not b:
+        return jsonify({"error": "Not found"}), 404
+    uid = g.user["sub"]
+    if b["candidate_id"] != uid and b["interviewer_id"] != uid:
+        return jsonify({"error": "Access denied"}), 403
+    return jsonify(row(b))
+
+
+@app.route("/bookings/<booking_id>/cancel", methods=["POST"])
+@require_auth
+def cancel_booking(booking_id):
+    with get_db() as c:
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+        if not b:
+            return jsonify({"error": "Not found"}), 404
+        uid = g.user["sub"]
+        if b["candidate_id"] != uid and b["interviewer_id"] != uid:
+            return jsonify({"error": "Access denied"}), 403
+        if b["status"] in ("cancelled", "completed", "rejected"):
+            return jsonify({"error": f"Cannot cancel a {b['status']} booking"}), 409
+        pay_status = "refunded" if b["payment_status"] == "paid" else b["payment_status"]
+        c.execute(
+            "UPDATE bookings SET status='cancelled',payment_status=? WHERE id=?",
+            (pay_status, booking_id),
+        )
+        if b["slot_id"]:
+            c.execute("UPDATE availability_slots SET is_booked=0 WHERE id=?", (b["slot_id"],))
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+    fire_booking_event("BookingCancelled", row(b))
+    return jsonify(row(b))
+
+
+@app.route("/bookings/<booking_id>/complete", methods=["POST"])
+@require_role("interviewer")
+def complete_booking(booking_id):
+    with get_db() as c:
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+        if not b or b["interviewer_id"] != g.user["sub"]:
+            return jsonify({"error": "Not found or access denied"}), 404
+        c.execute("UPDATE bookings SET status='completed' WHERE id=?", (booking_id,))
+        b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
+    fire_booking_event("BookingCompleted", row(b))
+    return jsonify(row(b))
+
+
+if __name__ == "__main__":
+    init_db()
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8002)), debug=os.getenv("FLASK_DEBUG") == "1")

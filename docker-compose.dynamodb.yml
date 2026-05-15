@@ -1,0 +1,37 @@
+# DynamoDB Local — use with: docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml up --build
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/data"]
+    ports:
+      - "8042:8000"
+    volumes:
+      - dynamodb-data:/data
+
+  dynamodb-init:
+    image: python:3.12-slim
+    working_dir: /app
+    volumes:
+      - ./scripts:/app/scripts
+    environment:
+      DYNAMODB_ENDPOINT: http://dynamodb:8000
+      AWS_REGION: eu-west-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    command: sh -c "pip install -q boto3 && python scripts/init_dynamodb_tables.py"
+    depends_on:
+      - dynamodb
+
+  user-service:
+    environment:
+      USE_DYNAMODB: "true"
+      DYNAMODB_ENDPOINT: http://dynamodb:8000
+      AWS_REGION: eu-west-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    depends_on:
+      dynamodb-init:
+        condition: service_completed_successfully
+
+volumes:
+  dynamodb-data:

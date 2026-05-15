@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hiresphere-config
+  namespace: hiresphere
+data:
+  JWT_SECRET: "change-me-in-production"
+  USE_DYNAMODB: "true"
+  AWS_REGION: "eu-west-1"
+  S3_BUCKET: "hiresphere-dev-submissions-ACCOUNT_ID"
+  USER_SERVICE_URL: "http://user-service:8000"
+  BOOKING_SERVICE_URL: "http://booking-service:8000"
+  INTERVIEW_SERVICE_URL: "http://interview-service:8000"
+  NOTIFICATION_SERVICE_URL: "http://notification-service:8000"
+  SUBMISSION_SERVICE_URL: "http://submission-service:8000"
+  MESSAGING_SERVICE_URL: "http://messaging-service:8000"

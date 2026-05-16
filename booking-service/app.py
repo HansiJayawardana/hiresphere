@@ -124,6 +124,7 @@ def liveness():
 @app.route("/health/ready")
 def readiness():
     try:
+        init_db()
         with get_db() as c:
             c.execute("SELECT 1")
         return jsonify({"status": "ready", "circuit": payment_breaker.state.value})
@@ -384,11 +385,24 @@ def reject_booking(booking_id):
     return jsonify(row(b))
 
 
+def _booking_with_slot(c, booking_row):
+    d = row(booking_row)
+    if d.get("slot_id"):
+        slot = c.execute(
+            "SELECT start_time, end_time FROM availability_slots WHERE id=?",
+            (d["slot_id"],),
+        ).fetchone()
+        if slot:
+            d["slot_start_time"] = slot["start_time"]
+            d["slot_end_time"] = slot["end_time"]
+    return d
+
+
 @app.route("/bookings", methods=["GET"])
 @require_auth
 def list_bookings():
-    uid = g.user.get("sub") or g.user.get("id")
-    role = (g.user.get("role") or g.user.get("custom:role") or "candidate").lower().strip()
+    uid = str(g.user.get("sub") or g.user.get("id") or "")
+    role = (g.user.get("role") or "candidate").lower().strip()
     with get_db() as c:
         if role == "interviewer":
             rows = c.execute(
@@ -400,7 +414,7 @@ def list_bookings():
                 "SELECT * FROM bookings WHERE candidate_id=? ORDER BY created_at DESC",
                 (uid,),
             ).fetchall()
-    return jsonify([row(r) for r in rows])
+        return jsonify([_booking_with_slot(c, r) for r in rows])
 
 
 @app.route("/bookings/<booking_id>", methods=["GET"])
@@ -463,6 +477,8 @@ def internal_interviewers_with_slots():
     return jsonify({"interviewer_ids": [r["interviewer_id"] for r in rows]})
 
 
+# Gunicorn does not run `if __name__ == "__main__"` — create tables at import.
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8002)), debug=os.getenv("FLASK_DEBUG") == "1")

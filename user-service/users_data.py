@@ -193,7 +193,20 @@ def update_user(uid: str, fields: dict) -> dict | None:
     return get_by_id(uid)
 
 
+def _is_test_user(u: dict) -> bool:
+    """Hide API smoke-test accounts from candidate search."""
+    email = (u.get("email") or "").lower().strip()
+    if email.endswith("@test.com"):
+        return True
+    name = (u.get("full_name") or "").strip()
+    if name in ("IV Test", "IV", "T", "Cand Test", "C"):
+        return True
+    return False
+
+
 def _match_interviewer(u, filters: dict) -> bool:
+    if _is_test_user(u):
+        return False
     if filters.get("verified_only") and not u.get("is_verified"):
         return False
     if v := filters.get("domain"):
@@ -225,8 +238,8 @@ def _match_interviewer(u, filters: dict) -> bool:
     return True
 
 
-def merge_interviewers_with_open_slots(rows: list, filters: dict) -> list:
-    """Include interviewers who published slots (booking DB) even if user row was missing from search."""
+def _open_slot_interviewer_ids() -> tuple[set[str], bool]:
+    """IDs with at least one open slot in booking-service. Second value: booking reachable."""
     import requests
     from config import BOOKING_SERVICE_URL
 
@@ -235,45 +248,89 @@ def merge_interviewers_with_open_slots(rows: list, filters: dict) -> list:
             f"{BOOKING_SERVICE_URL}/internal/interviewers-with-slots",
             timeout=5,
         )
-        if not r.ok:
-            return rows
-        slot_ids = r.json().get("interviewer_ids") or []
+        if r.ok:
+            ids = {str(x) for x in (r.json().get("interviewer_ids") or []) if x}
+            return ids, True
     except Exception:
-        return rows
+        pass
+    return set(), False
 
-    seen = {str(u.get("id")) for u in rows}
-    for iid in slot_ids:
-        iid = str(iid)
-        if iid in seen:
-            continue
-        u = get_by_id(iid)
-        if not u or u.get("role") != "interviewer":
-            continue
-        if _match_interviewer(u, filters):
-            rows.append(u)
-            seen.add(iid)
-    return rows
+
+def _stub_interviewer(uid: str) -> dict:
+    """Profile row missing after pod restart — still show if open slots exist."""
+    return _normalize(
+        {
+            "id": uid,
+            "pk": uid,
+            "role": "interviewer",
+            "full_name": "Interviewer",
+            "email": "",
+            "bio": "",
+            "domain": "Backend",
+            "interview_types": ["DSA"],
+            "experience_level": "Senior",
+            "specialization_badges": ["Verified"],
+            "experience_yrs": 0,
+            "hourly_rate": 100.0,
+            "rating": 0.0,
+            "rating_count": 0,
+            "is_verified": 1,
+            "created_at": datetime.datetime.utcnow().isoformat(),
+        }
+    )
+
+
+def _interviewer_record_for_search(uid: str) -> dict | None:
+    uid = str(uid)
+    u = get_by_id(uid)
+    if u:
+        if _is_test_user(u):
+            return None
+        if u.get("role") != "interviewer":
+            u = dict(u)
+            u["role"] = "interviewer"
+            u["is_verified"] = 1
+        return _normalize(u)
+    return _stub_interviewer(uid)
 
 
 def search_interviewers(filters: dict, page: int, per_page: int):
     if _use_ddb():
-        rows = [
+        db_rows = [
             _normalize(u)
             for u in _ddb().scan(TABLE)
             if u.get("role") == "interviewer"
         ]
     else:
         with _sqlite() as c:
-            rows = [dict(r) for r in c.execute("SELECT * FROM users WHERE role='interviewer'").fetchall()]
-        rows = [_normalize(r) for r in rows]
+            raw = c.execute("SELECT * FROM users WHERE role='interviewer'").fetchall()
+        db_rows = [_normalize(dict(r)) for r in raw]
 
-    rows = merge_interviewers_with_open_slots(rows, filters)
+    slot_ids, slots_ok = _open_slot_interviewer_ids()
+    rows = []
+    seen: set[str] = set()
 
-    filtered = [u for u in rows if _match_interviewer(u, filters)]
-    filtered.sort(key=lambda x: float(x.get("rating", 0)), reverse=True)
-    total = len(filtered)
+    if slots_ok:
+        for iid in slot_ids:
+            u = _interviewer_record_for_search(iid)
+            if not u or iid in seen:
+                continue
+            if _match_interviewer(u, filters):
+                rows.append(u)
+                seen.add(iid)
+    else:
+        for u in db_rows:
+            uid = str(u.get("id") or "")
+            if not uid or uid in seen:
+                continue
+            if _match_interviewer(u, filters):
+                rows.append(u)
+                seen.add(uid)
+
+    rows.sort(key=lambda x: float(x.get("rating", 0)), reverse=True)
+    total = len(rows)
     start = (page - 1) * per_page
-    return filtered[start : start + per_page], total
+    return rows[start : start + per_page], total
 
 
 def update_rating(uid: str, score: float):

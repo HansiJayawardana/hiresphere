@@ -66,8 +66,9 @@ def readiness():
 @app.route("/submissions", methods=["POST"])
 @require_role("candidate")
 def create_submission():
-    title = request.form.get("challenge_title") or (request.get_json() or {}).get("challenge_title")
-    github_url = request.form.get("github_url") or (request.get_json() or {}).get("github_url")
+    json_body = request.get_json(silent=True) or {}
+    title = request.form.get("challenge_title") or json_body.get("challenge_title")
+    github_url = request.form.get("github_url") or json_body.get("github_url")
     if not title:
         return jsonify({"error": "challenge_title required"}), 400
     sid = str(uuid.uuid4())
@@ -76,6 +77,11 @@ def create_submission():
     if "file" in request.files:
         f = request.files["file"]
         if f.filename:
+            f.seek(0, os.SEEK_END)
+            size_mb = f.tell() / (1024 * 1024)
+            f.seek(0)
+            if size_mb > MAX_FILE_MB:
+                return jsonify({"error": f"File too large (max {MAX_FILE_MB} MB)"}), 413
             file_name = secure_filename(f.filename)
             file_path = os.path.join(UPLOAD_DIR, f"{sid}_{file_name}")
             f.save(file_path)
@@ -166,6 +172,7 @@ def annotate(submission_id):
     return jsonify(row(r)), 201
 
 
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8005)), debug=os.getenv("FLASK_DEBUG") == "1")

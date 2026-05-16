@@ -217,7 +217,7 @@ Resources:
     Properties:
       Name: !Sub "${ProjectName}-${EnvironmentName}"
       RoleArn: !GetAtt EksClusterRole.Arn
-      Version: "1.29"
+      Version: "1.31"
       ResourcesVpcConfig:
         SubnetIds:
           - !Ref PublicSubnetA
@@ -236,10 +236,10 @@ Resources:
         - !Ref PublicSubnetB
       ScalingConfig:
         MinSize: 1
-        DesiredSize: 2
-        MaxSize: 4
+        DesiredSize: 1
+        MaxSize: 2
       InstanceTypes:
-        - t3.medium
+        - t3.small
 
   ApiGateway:
     Type: AWS::ApiGatewayV2::Api
@@ -260,6 +260,15 @@ Resources:
       IntegrationUri: !Sub "${BackendUrl}/api/{proxy}"
       PayloadFormatVersion: "1.0"
 
+  ApiHealthIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApiGateway
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: GET
+      IntegrationUri: !Sub "${BackendUrl}/health/live"
+      PayloadFormatVersion: "1.0"
+
   ApiRouteProxy:
     Type: AWS::ApiGatewayV2::Route
     Properties:
@@ -272,7 +281,7 @@ Resources:
     Properties:
       ApiId: !Ref ApiGateway
       RouteKey: "GET /health/live"
-      Target: !Sub "integrations/${ApiIntegration}"
+      Target: !Sub "integrations/${ApiHealthIntegration}"
 
   ApiStage:
     Type: AWS::ApiGatewayV2::Stage

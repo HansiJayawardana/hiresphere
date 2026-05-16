@@ -6,7 +6,7 @@ import jwt
 import requests
 from flask import g, jsonify, request
 
-from config import COGNITO_CLIENT_ID, COGNITO_REGION, COGNITO_USER_POOL_ID, JWT_SECRET
+from config import COGNITO_CLIENT_ID, COGNITO_REGION, COGNITO_USER_POOL_ID, JWT_SECRET, USER_SERVICE_URL
 
 SECRET = JWT_SECRET
 ALGORITHM = "HS256"
@@ -52,6 +52,35 @@ def _decode_cognito(token: str) -> dict:
     }
 
 
+def enrich_user_from_profile(user: dict) -> dict:
+    """Resolve DB role/id — Cognito ID tokens lack custom:role."""
+    uid = user.get("sub") or user.get("id")
+    if not uid:
+        return user
+    try:
+        params = {}
+        if user.get("email"):
+            params["email"] = user["email"]
+        r = requests.get(
+            f"{USER_SERVICE_URL}/internal/users/{uid}/brief",
+            params=params,
+            timeout=3,
+        )
+        if r.status_code == 200:
+            brief = r.json()
+            if brief.get("role"):
+                user["role"] = brief["role"]
+            if brief.get("id"):
+                user["sub"] = str(brief["id"])
+            if brief.get("email"):
+                user["email"] = brief["email"]
+    except Exception:
+        pass
+    if not user.get("role"):
+        user["role"] = "candidate"
+    return user
+
+
 def create_token(user_id: str, email: str, role: str) -> str:
     payload = {
         "sub": user_id,
@@ -64,12 +93,26 @@ def create_token(user_id: str, email: str, role: str) -> str:
 
 
 def decode_token(token: str) -> dict:
-    if COGNITO_USER_POOL_ID:
-        try:
-            return _decode_cognito(token)
-        except Exception:
-            pass
-    return jwt.decode(token, SECRET, algorithms=[ALGORITHM])
+    """Decode JWT: Cognito ID/access tokens use RS256; API login uses HS256."""
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.DecodeError as e:
+        raise jwt.InvalidTokenError(str(e)) from e
+
+    alg = header.get("alg")
+
+    if alg == "RS256":
+        if not COGNITO_USER_POOL_ID:
+            raise jwt.InvalidTokenError("RS256 token but Cognito pool is not configured on server")
+        return _decode_cognito(token)
+
+    if alg == "HS256":
+        payload = jwt.decode(token, SECRET, algorithms=[ALGORITHM])
+        if not payload.get("role") and payload.get("custom:role"):
+            payload["role"] = payload["custom:role"]
+        return payload
+
+    raise jwt.InvalidTokenError(f"Unsupported token algorithm: {alg}")
 
 
 def require_auth(f):
@@ -80,7 +123,7 @@ def require_auth(f):
             return jsonify({"error": "Missing or invalid Authorization header"}), 401
         token = auth_header.split(" ", 1)[1]
         try:
-            g.user = decode_token(token)
+            g.user = enrich_user_from_profile(decode_token(token))
         except jwt.ExpiredSignatureError:
             return jsonify({"error": "Token expired"}), 401
         except jwt.InvalidTokenError as e:
@@ -95,7 +138,9 @@ def require_role(*roles):
         @wraps(f)
         @require_auth
         def wrapper(*args, **kwargs):
-            if g.user.get("role") not in roles:
+            role = (g.user.get("role") or "candidate").lower().strip()
+            allowed = {r.lower() for r in roles}
+            if role not in allowed:
                 return jsonify({"error": "Forbidden: insufficient role"}), 403
             return f(*args, **kwargs)
 

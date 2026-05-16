@@ -197,6 +197,26 @@ def internal_email(user_id):
     return jsonify({"email": user["email"]})
 
 
+@app.route("/internal/users/<user_id>/brief", methods=["GET"])
+def internal_brief(user_id):
+    """Service-to-service: canonical id + role for booking/session auth."""
+    user = store.get_by_id(user_id)
+    if not user:
+        email = (request.args.get("email") or "").strip()
+        if email:
+            user = store.get_by_email(email)
+    if not user:
+        return jsonify({"error": "Not found"}), 404
+    uid = str(user.get("id") or user.get("pk") or user_id)
+    return jsonify(
+        {
+            "id": uid,
+            "role": (user.get("role") or "candidate").lower().strip(),
+            "email": user.get("email") or "",
+        }
+    )
+
+
 @app.route("/internal/users/<user_id>/rating", methods=["POST"])
 def update_rating(user_id):
     data = request.get_json() or {}
@@ -206,6 +226,7 @@ def update_rating(user_id):
     return jsonify({"rating": result["rating"], "rating_count": result["rating_count"]})
 
 
+store.init_db()
+
 if __name__ == "__main__":
-    store.init_db()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8001)), debug=os.getenv("FLASK_DEBUG") == "1")

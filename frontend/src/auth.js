@@ -10,6 +10,23 @@ export function initAuth() {
   }
 }
 
+/** Clear stale tokens that block the Cognito UI (run once on load). */
+export function clearStaleAuth() {
+  const token = localStorage.getItem("hs_token");
+  if (!token) return;
+  try {
+    const part = token.split(".")[1];
+    if (!part) return;
+    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/")));
+    if (payload.iss?.includes("cognito-idp") && !cognitoConfigured) {
+      localStorage.removeItem("hs_token");
+      localStorage.removeItem("hs_user");
+    }
+  } catch {
+    /* keep token */
+  }
+}
+
 export function isCognitoEnabled() {
   return cognitoConfigured;
 }

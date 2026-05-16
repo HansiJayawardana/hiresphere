@@ -12,6 +12,7 @@ import Messages from "./pages/Messages";
 import LiveSession from "./pages/LiveSession";
 import InterviewerPanel from "./pages/InterviewerPanel";
 import CognitoAuth from "./pages/CognitoAuth";
+import { Authenticator } from "@aws-amplify/ui-react";
 
 function Nav() {
   const [, tick] = useState(0);
@@ -140,9 +141,11 @@ function AppRoutes() {
 export default function App() {
   if (isCognitoEnabled()) {
     return (
-      <CognitoAuth>
-        <AppRoutes />
-      </CognitoAuth>
+      <Authenticator.Provider>
+        <CognitoAuth publicHome={<HomeLanding />}>
+          <AppRoutes />
+        </CognitoAuth>
+      </Authenticator.Provider>
     );
   }
   return <AppRoutes />;

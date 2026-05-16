@@ -18,3 +18,7 @@ applications:
       cache:
         paths:
           - node_modules/**/*
+    customRedirects:
+      - source: "/<*>"
+        target: "/index.html"
+        status: "200"

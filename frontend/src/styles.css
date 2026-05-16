@@ -66,6 +66,9 @@ label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: .
   --amplify-colors-border-primary: #3a4a6b;
   --amplify-components-button-primary-background-color: var(--accent);
 }
+[data-amplify-authenticator] {
+  min-height: 420px;
+}
 [data-amplify-authenticator] [data-amplify-router] {
   background: var(--surface);
   border: 1px solid #2a3555;
@@ -73,6 +76,14 @@ label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: .
   padding: 1rem;
   margin: 1rem auto;
   max-width: 420px;
+  color: var(--text);
+}
+.cognito-shell,
+.signed-out-shell {
+  min-height: 100vh;
+}
+.signed-out-shell .card {
+  margin-top: 1rem;
 }
 .flex { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
 .chat { height: 280px; overflow-y: auto; background: var(--bg); border-radius: 8px; padding: .75rem; margin-bottom: .5rem; }

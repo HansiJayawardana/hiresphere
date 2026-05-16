@@ -1,0 +1,20 @@
+# Monorepo: must live at repo ROOT with `applications` (AWS Amplify requirement).
+version: 1
+applications:
+  - appRoot: frontend
+    frontend:
+      phases:
+        preBuild:
+          commands:
+            - node -v
+            - npm ci || npm install
+        build:
+          commands:
+            - npm run build
+      artifacts:
+        baseDirectory: dist
+        files:
+          - "**/*"
+      cache:
+        paths:
+          - node_modules/**/*

@@ -56,6 +56,24 @@ label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: .
 .hero { text-align: center; padding: 3rem 1rem; }
 .hero h1 { font-size: 2.2rem; margin-bottom: .5rem; }
 .muted { color: var(--muted); }
+
+/* Amplify Authenticator on dark HireSphere theme */
+[data-amplify-authenticator] {
+  --amplify-colors-background-primary: var(--surface);
+  --amplify-colors-background-secondary: var(--surface2);
+  --amplify-colors-font-primary: var(--text);
+  --amplify-colors-font-secondary: var(--muted);
+  --amplify-colors-border-primary: #3a4a6b;
+  --amplify-components-button-primary-background-color: var(--accent);
+}
+[data-amplify-authenticator] [data-amplify-router] {
+  background: var(--surface);
+  border: 1px solid #2a3555;
+  border-radius: var(--radius);
+  padding: 1rem;
+  margin: 1rem auto;
+  max-width: 420px;
+}
 .flex { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
 .chat { height: 280px; overflow-y: auto; background: var(--bg); border-radius: 8px; padding: .75rem; margin-bottom: .5rem; }
 pre.code { background: #0d1117; padding: 1rem; border-radius: 8px; overflow: auto; min-height: 200px; }

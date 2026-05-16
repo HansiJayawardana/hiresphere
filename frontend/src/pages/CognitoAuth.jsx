@@ -36,12 +36,12 @@ function CognitoGate({ user, location, ready, setReady, syncError, setSyncError,
     }
   }, [user, setReady, setSyncError]);
 
-  if (!user && location.pathname === "/register") {
-    return <Register />;
-  }
-
   if (!user) {
-    return null;
+    if (location.pathname === "/register") {
+      return <Register />;
+    }
+    // Must not return null — Amplify Authenticator leaves a blank page when children are empty.
+    return children;
   }
 
   return (
@@ -64,7 +64,7 @@ function CognitoGate({ user, location, ready, setReady, syncError, setSyncError,
       ) : ready ? (
         children
       ) : (
-        <div className="layout muted">Syncing profileâ€¦</div>
+        <div className="layout muted">Syncing profile…</div>
       )}
     </CognitoBridge>
   );

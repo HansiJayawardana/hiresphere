@@ -6,7 +6,7 @@ metadata:
   name: user-service
   namespace: hiresphere
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels: { app: user-service }
   template:
@@ -15,16 +15,25 @@ spec:
     spec:
       containers:
         - name: user-service
-          image: hiresphere/user-service:latest
-          imagePullPolicy: IfNotPresent
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/user-service:fix-search-v1
+          imagePullPolicy: Always
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
+          env:
+            - name: DATA_DIR
+              value: "/data"
+          volumeMounts:
+            - name: user-data
+              mountPath: /data
           livenessProbe:
             httpGet: { path: /health/live, port: 8000 }
             initialDelaySeconds: 10
           readinessProbe:
             httpGet: { path: /health/ready, port: 8000 }
             initialDelaySeconds: 5
+      volumes:
+        - name: user-data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -41,7 +50,7 @@ metadata:
   name: booking-service
   namespace: hiresphere
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels: { app: booking-service }
   template:
@@ -50,13 +59,23 @@ spec:
     spec:
       containers:
         - name: booking-service
-          image: hiresphere/booking-service:latest
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/booking-service:fix-search-v1
+          imagePullPolicy: Always
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
+          env:
+            - name: DATA_DIR
+              value: "/data"
+          volumeMounts:
+            - name: booking-data
+              mountPath: /data
           livenessProbe:
             httpGet: { path: /health/live, port: 8000 }
           readinessProbe:
             httpGet: { path: /health/ready, port: 8000 }
+      volumes:
+        - name: booking-data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -73,7 +92,7 @@ metadata:
   name: interview-service
   namespace: hiresphere
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels: { app: interview-service }
   template:
@@ -82,7 +101,7 @@ spec:
     spec:
       containers:
         - name: interview-service
-          image: hiresphere/interview-service:latest
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/interview-service:latest
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
           livenessProbe:
@@ -114,7 +133,7 @@ spec:
     spec:
       containers:
         - name: notification-service
-          image: hiresphere/notification-service:latest
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/notification-service:latest
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
 ---
@@ -142,7 +161,7 @@ spec:
     spec:
       containers:
         - name: submission-service
-          image: hiresphere/submission-service:latest
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/submission-service:latest
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
 ---
@@ -170,7 +189,7 @@ spec:
     spec:
       containers:
         - name: messaging-service
-          image: hiresphere/messaging-service:latest
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/messaging-service:latest
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
 ---
@@ -189,7 +208,7 @@ metadata:
   name: api-gateway
   namespace: hiresphere
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels: { app: api-gateway }
   template:
@@ -198,7 +217,7 @@ spec:
     spec:
       containers:
         - name: api-gateway
-          image: hiresphere/api-gateway:latest
+          image: 132769310661.dkr.ecr.eu-west-1.amazonaws.com/hiresphere/api-gateway:latest
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: hiresphere-config } }]
           livenessProbe:
@@ -215,3 +234,4 @@ spec:
   type: LoadBalancer
   selector: { app: api-gateway }
   ports: [{ port: 80, targetPort: 8000 }]
+

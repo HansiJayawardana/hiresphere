@@ -48,6 +48,7 @@ def init_db():
                 c.execute(f"ALTER TABLE users ADD COLUMN {col} {typedef}")
             except sqlite3.OperationalError:
                 pass
+        c.execute("UPDATE users SET is_verified=1 WHERE role='interviewer' AND (is_verified IS NULL OR is_verified=0)")
 
 
 def _sqlite():
@@ -76,6 +77,9 @@ def row_to_dict(row, include_private=False):
         d = _normalize(row)
     else:
         d = _normalize(dict(row))
+    uid = d.get("id") or d.get("pk")
+    if uid is not None:
+        d["id"] = str(uid)
     if not include_private:
         d.pop("email", None)
     d.pop("password_hash", None)
@@ -103,7 +107,7 @@ def get_by_email(email: str):
 
 
 def create_user(data: dict, password_hash: str) -> dict:
-    uid = str(uuid.uuid4())
+    uid = str(data.get("id") or uuid.uuid4())
     now = datetime.datetime.utcnow().isoformat()
     verified = 1 if data.get("role") == "interviewer" else 0
     record = {
@@ -189,6 +193,68 @@ def update_user(uid: str, fields: dict) -> dict | None:
     return get_by_id(uid)
 
 
+def _match_interviewer(u, filters: dict) -> bool:
+    if filters.get("verified_only") and not u.get("is_verified"):
+        return False
+    if v := filters.get("domain"):
+        ud = (u.get("domain") or "").strip().lower()
+        if ud != v.strip().lower() and v.strip().lower() not in ud:
+            return False
+    if v := filters.get("interview_type"):
+        it = u.get("interview_types") or []
+        if isinstance(it, str):
+            it = json.loads(it) if it.startswith("[") else [it]
+        if not any(v in str(x) for x in it) and v not in json.dumps(u.get("interview_types", "")):
+            return False
+    if v := filters.get("experience_level"):
+        if u.get("experience_level") != v:
+            return False
+    if v := filters.get("min_experience"):
+        if int(u.get("experience_yrs", 0)) < int(v):
+            return False
+    if v := filters.get("max_rate"):
+        if float(u.get("hourly_rate", 0)) > float(v):
+            return False
+    if v := filters.get("min_rating"):
+        if float(u.get("rating", 0)) < float(v):
+            return False
+    if v := filters.get("badge"):
+        badges = u.get("specialization_badges") or []
+        if v not in json.dumps(badges):
+            return False
+    return True
+
+
+def merge_interviewers_with_open_slots(rows: list, filters: dict) -> list:
+    """Include interviewers who published slots (booking DB) even if user row was missing from search."""
+    import requests
+    from config import BOOKING_SERVICE_URL
+
+    try:
+        r = requests.get(
+            f"{BOOKING_SERVICE_URL}/internal/interviewers-with-slots",
+            timeout=5,
+        )
+        if not r.ok:
+            return rows
+        slot_ids = r.json().get("interviewer_ids") or []
+    except Exception:
+        return rows
+
+    seen = {str(u.get("id")) for u in rows}
+    for iid in slot_ids:
+        iid = str(iid)
+        if iid in seen:
+            continue
+        u = get_by_id(iid)
+        if not u or u.get("role") != "interviewer":
+            continue
+        if _match_interviewer(u, filters):
+            rows.append(u)
+            seen.add(iid)
+    return rows
+
+
 def search_interviewers(filters: dict, page: int, per_page: int):
     if _use_ddb():
         rows = [
@@ -201,37 +267,9 @@ def search_interviewers(filters: dict, page: int, per_page: int):
             rows = [dict(r) for r in c.execute("SELECT * FROM users WHERE role='interviewer'").fetchall()]
         rows = [_normalize(r) for r in rows]
 
-    def match(u):
-        if filters.get("verified_only") and not u.get("is_verified"):
-            return False
-        if v := filters.get("domain"):
-            if v.lower() not in (u.get("domain") or "").lower():
-                return False
-        if v := filters.get("interview_type"):
-            it = u.get("interview_types") or []
-            if isinstance(it, str):
-                it = json.loads(it) if it.startswith("[") else [it]
-            if not any(v in str(x) for x in it) and v not in json.dumps(u.get("interview_types", "")):
-                return False
-        if v := filters.get("experience_level"):
-            if u.get("experience_level") != v:
-                return False
-        if v := filters.get("min_experience"):
-            if int(u.get("experience_yrs", 0)) < int(v):
-                return False
-        if v := filters.get("max_rate"):
-            if float(u.get("hourly_rate", 0)) > float(v):
-                return False
-        if v := filters.get("min_rating"):
-            if float(u.get("rating", 0)) < float(v):
-                return False
-        if v := filters.get("badge"):
-            badges = u.get("specialization_badges") or []
-            if v not in json.dumps(badges):
-                return False
-        return True
+    rows = merge_interviewers_with_open_slots(rows, filters)
 
-    filtered = [u for u in rows if match(u)]
+    filtered = [u for u in rows if _match_interviewer(u, filters)]
     filtered.sort(key=lambda x: float(x.get("rating", 0)), reverse=True)
     total = len(filtered)
     start = (page - 1) * per_page

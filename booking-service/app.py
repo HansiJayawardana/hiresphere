@@ -9,6 +9,8 @@ import datetime
 import sqlite3
 import time
 import random
+import threading
+from contextlib import contextmanager
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared"))
 
@@ -28,11 +30,19 @@ DB = db_file(os.path.dirname(__file__), "bookings.db")
 payment_breaker = CircuitBreaker("stripe", failure_threshold=3, recovery_timeout=20.0)
 
 
+@contextmanager
 def get_db():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
-    return c
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -79,7 +89,9 @@ def charge_payment(amount_usd):
     )
 
 
-def fire_booking_event(event, booking, extra=None):
+def _fire_booking_event_sync(event, booking, extra=None):
+    if not booking:
+        return
     payload = {
         "booking_id": booking["id"],
         "candidate_id": booking["candidate_id"],
@@ -93,6 +105,17 @@ def fire_booking_event(event, booking, extra=None):
         notify(event, email=interviewer_email, **{k: v for k, v in payload.items() if k != "email"})
 
 
+def fire_booking_event(event, booking, extra=None):
+    try:
+        threading.Thread(
+            target=_fire_booking_event_sync,
+            args=(event, booking, extra),
+            daemon=True,
+        ).start()
+    except Exception:
+        pass
+
+
 @app.route("/health/live")
 def liveness():
     return jsonify({"status": "ok", "service": "booking-service"})
@@ -101,7 +124,8 @@ def liveness():
 @app.route("/health/ready")
 def readiness():
     try:
-        get_db().execute("SELECT 1")
+        with get_db() as c:
+            c.execute("SELECT 1")
         return jsonify({"status": "ready", "circuit": payment_breaker.state.value})
     except Exception as e:
         return jsonify({"status": "not ready", "error": str(e)}), 503
@@ -180,12 +204,16 @@ def book_package(package_id):
 def add_slot():
     data = request.get_json() or {}
     try:
-        start = datetime.datetime.fromisoformat(data["start_time"])
-        end = datetime.datetime.fromisoformat(data["end_time"])
+        start = datetime.datetime.fromisoformat(
+            data["start_time"].replace("Z", "+00:00")
+        )
+        end = datetime.datetime.fromisoformat(data["end_time"].replace("Z", "+00:00"))
     except (KeyError, ValueError) as e:
         return jsonify({"error": f"Invalid datetime: {e}"}), 400
     if end <= start:
-        return jsonify({"error": "end_time must be after start_time"}), 400
+        return jsonify({
+            "error": "End time must be after start time (e.g. start 11:00 AM, end 12:00 PM — not 12:00 AM midnight).",
+        }), 400
     sid = str(uuid.uuid4())
     with get_db() as c:
         c.execute(
@@ -199,12 +227,27 @@ def add_slot():
 @app.route("/availability/<interviewer_id>", methods=["GET"])
 @require_auth
 def get_slots(interviewer_id):
+    uid = g.user.get("sub", "")
     with get_db() as c:
         rows = c.execute(
             "SELECT * FROM availability_slots WHERE interviewer_id=? AND is_booked=0 ORDER BY start_time",
             (interviewer_id,),
         ).fetchall()
-    return jsonify([row(r) for r in rows])
+        out = []
+        for r in rows:
+            item = row(r)
+            pend = c.execute(
+                "SELECT id, candidate_id, status FROM bookings WHERE slot_id=? AND status='pending'",
+                (r["id"],),
+            ).fetchone()
+            if pend:
+                item["pending_booking_id"] = pend["id"]
+                item["pending_by_you"] = pend["candidate_id"] == uid
+            else:
+                item["pending_booking_id"] = None
+                item["pending_by_you"] = False
+            out.append(item)
+    return jsonify(out)
 
 
 @app.route("/availability/<slot_id>", methods=["DELETE"])
@@ -224,38 +267,58 @@ def delete_slot(slot_id):
 @app.route("/bookings", methods=["POST"])
 @require_role("candidate")
 def create_booking():
-    data = request.get_json() or {}
-    with get_db() as c:
-        slot = c.execute(
-            "SELECT * FROM availability_slots WHERE id=?", (data.get("slot_id", ""),)
-        ).fetchone()
-    if not slot:
-        return jsonify({"error": "Slot not found"}), 404
-    if slot["is_booked"]:
-        return jsonify({"error": "Slot already booked"}), 409
-    amount = float(data.get("amount_usd", 0.0))
-    bid = str(uuid.uuid4())
-    now = datetime.datetime.utcnow().isoformat()
-    with get_db() as c:
-        c.execute(
-            "INSERT INTO bookings VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                bid,
-                g.user["sub"],
-                slot["interviewer_id"],
-                slot["id"],
-                None,
-                "pending",
-                "unpaid",
-                None,
-                amount,
-                data.get("notes", ""),
-                now,
-            ),
-        )
-        b = c.execute("SELECT * FROM bookings WHERE id=?", (bid,)).fetchone()
-    fire_booking_event("BookingRequested", row(b), start_time=slot["start_time"])
-    return jsonify(row(b)), 201
+    try:
+        data = request.get_json() or {}
+        slot_id = data.get("slot_id", "")
+        if not slot_id:
+            return jsonify({"error": "slot_id is required"}), 400
+        with get_db() as c:
+            slot = c.execute(
+                "SELECT * FROM availability_slots WHERE id=?", (slot_id,)
+            ).fetchone()
+        if not slot:
+            return jsonify({"error": "Slot not found"}), 404
+        if slot["is_booked"]:
+            return jsonify({"error": "Slot already booked"}), 409
+        amount = float(data.get("amount_usd", 0.0))
+        bid = str(uuid.uuid4())
+        now = datetime.datetime.utcnow().isoformat()
+        with get_db() as c:
+            pending = c.execute(
+                "SELECT * FROM bookings WHERE slot_id=? AND status='pending'",
+                (slot_id,),
+            ).fetchone()
+            if pending:
+                if pending["candidate_id"] == g.user["sub"]:
+                    return jsonify(row(pending)), 200
+                return jsonify(
+                    {
+                        "error": "Another candidate already requested this slot. Pick a different time.",
+                    }
+                ), 409
+            c.execute(
+                """INSERT INTO bookings
+                (id,candidate_id,interviewer_id,slot_id,package_id,status,payment_status,payment_ref,amount_usd,notes,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    bid,
+                    g.user["sub"],
+                    slot["interviewer_id"],
+                    slot["id"],
+                    None,
+                    "pending",
+                    "unpaid",
+                    None,
+                    amount,
+                    data.get("notes", ""),
+                    now,
+                ),
+            )
+            b = c.execute("SELECT * FROM bookings WHERE id=?", (bid,)).fetchone()
+        fire_booking_event("BookingRequested", row(b), {"start_time": slot["start_time"]})
+        return jsonify(row(b)), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/bookings/<booking_id>/accept", methods=["POST"])
@@ -285,7 +348,11 @@ def accept_booking(booking_id):
         slot = None
         if b["slot_id"]:
             slot = c.execute("SELECT * FROM availability_slots WHERE id=?", (b["slot_id"],)).fetchone()
-    fire_booking_event("BookingConfirmed", row(b), start_time=slot["start_time"] if slot else "TBD")
+    fire_booking_event(
+        "BookingConfirmed",
+        row(b),
+        {"start_time": slot["start_time"] if slot else "TBD"},
+    )
     try:
         requests.post(
             f"{INTERVIEW_SERVICE_URL}/internal/sessions/from-booking",
@@ -320,12 +387,19 @@ def reject_booking(booking_id):
 @app.route("/bookings", methods=["GET"])
 @require_auth
 def list_bookings():
-    uid, role = g.user["sub"], g.user["role"]
-    col = "candidate_id" if role == "candidate" else "interviewer_id"
+    uid = g.user.get("sub") or g.user.get("id")
+    role = (g.user.get("role") or g.user.get("custom:role") or "candidate").lower().strip()
     with get_db() as c:
-        rows = c.execute(
-            f"SELECT * FROM bookings WHERE {col}=? ORDER BY created_at DESC", (uid,)
-        ).fetchall()
+        if role == "interviewer":
+            rows = c.execute(
+                "SELECT * FROM bookings WHERE interviewer_id=? ORDER BY created_at DESC",
+                (uid,),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM bookings WHERE candidate_id=? ORDER BY created_at DESC",
+                (uid,),
+            ).fetchall()
     return jsonify([row(r) for r in rows])
 
 
@@ -377,6 +451,16 @@ def complete_booking(booking_id):
         b = c.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone()
     fire_booking_event("BookingCompleted", row(b))
     return jsonify(row(b))
+
+
+@app.route("/internal/interviewers-with-slots", methods=["GET"])
+def internal_interviewers_with_slots():
+    """Cluster-internal: interviewer IDs that have at least one open slot."""
+    with get_db() as c:
+        rows = c.execute(
+            "SELECT DISTINCT interviewer_id FROM availability_slots WHERE is_booked=0"
+        ).fetchall()
+    return jsonify({"interviewer_ids": [r["interviewer_id"] for r in rows]})
 
 
 if __name__ == "__main__":

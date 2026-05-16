@@ -1,3 +1,5 @@
+# Set COGNITO_USER_POOL_ID and COGNITO_CLIENT_ID to the same values as Amplify VITE_COGNITO_* (CloudFormation Outputs).
+# If left empty, user-service cannot verify Cognito ID tokens and POST /auth/cognito-sync returns 401.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -5,9 +7,12 @@ metadata:
   namespace: hiresphere
 data:
   JWT_SECRET: "change-me-in-production"
-  USE_DYNAMODB: "true"
+  USE_DYNAMODB: "false"
   AWS_REGION: "eu-west-1"
-  S3_BUCKET: "hiresphere-dev-submissions-ACCOUNT_ID"
+  COGNITO_REGION: "eu-west-1"
+  COGNITO_USER_POOL_ID: "eu-west-1_EK3JSl5Kv"
+  COGNITO_CLIENT_ID: "64092hi6k959v67unjs8b96bf1"
+  S3_BUCKET: "hiresphere-submissionsbucket-z9549iwrd1dh"
   USER_SERVICE_URL: "http://user-service:8000"
   BOOKING_SERVICE_URL: "http://booking-service:8000"
   INTERVIEW_SERVICE_URL: "http://interview-service:8000"

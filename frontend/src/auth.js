@@ -29,24 +29,30 @@ export function getUser() {
   return raw ? JSON.parse(raw) : null;
 }
 
-export function logout() {
+export async function logout() {
   localStorage.removeItem("hs_token");
   localStorage.removeItem("hs_user");
   if (cognitoConfigured) {
-    amplifySignOut().catch(() => {});
+    try {
+      await amplifySignOut({ global: true });
+    } catch {
+      /* session may already be cleared */
+    }
   }
   window.dispatchEvent(new Event("hs-auth"));
 }
 
 async function parseRes(res) {
+  const text = await res.text();
   let data = {};
   try {
-    data = await res.json();
+    data = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(`Server error (${res.status})`);
+    const snippet = text?.trim()?.slice(0, 240);
+    throw new Error(snippet || `Server error (${res.status})`);
   }
   if (!res.ok) {
-    throw new Error([data.error, data.hint].filter(Boolean).join(" — ") || "Request failed");
+    throw new Error([data.error, data.hint, data.detail].filter(Boolean).join(" — ") || "Request failed");
   }
   return data;
 }
@@ -95,14 +101,15 @@ export async function syncCognitoSession(_cognitoUser, role = "candidate") {
       full_name: email?.split("@")[0] || "User",
     }),
   });
-  let profile = {};
-  try {
-    profile = await res.json();
-  } catch {
-    profile = { email, role };
-  }
-  const user = { ...profile, id: profile.id || sub, role: profile.role || role };
-  setSession(idToken, user);
+  const profile = await parseRes(res);
+  const { token: apiToken, ...rest } = profile;
+  const user = {
+    ...rest,
+    id: rest.id || sub,
+    role: rest.role || role,
+    email: rest.email || email,
+  };
+  setSession(apiToken || idToken, user);
   return user;
 }
 

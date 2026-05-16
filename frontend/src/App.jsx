@@ -55,15 +55,54 @@ function Nav() {
         {user?.full_name} ({user?.role})
         {user?.is_verified ? " ✓ Verified" : ""}
       </span>
-      <button className="link" onClick={() => { logout(); window.location.href = "/login"; }}>
+      <button
+        className="link"
+        type="button"
+        onClick={async () => {
+          await logout();
+          window.location.replace(isCognitoEnabled() ? "/" : "/login");
+        }}
+      >
         Logout
       </button>
     </nav>
   );
 }
 
+function HomeLanding() {
+  const [role, setRole] = useState(() => localStorage.getItem("hs_pending_role") || "candidate");
+  function pick(r) {
+    localStorage.setItem("hs_pending_role", r);
+    setRole(r);
+  }
+  return (
+    <div className="layout" style={{ maxWidth: 520, margin: "0 auto 1rem" }}>
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Choose your role</h3>
+        <p className="muted">Pick before sign-up or sign-in so interviewer tools (time slots) work.</p>
+        <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+          {["candidate", "interviewer"].map((r) => (
+            <button
+              key={r}
+              type="button"
+              className={role === r ? "btn" : "btn secondary"}
+              onClick={() => pick(r)}
+            >
+              {r === "candidate" ? "Candidate" : "Interviewer"}
+            </button>
+          ))}
+        </div>
+        <p className="muted" style={{ marginTop: "1rem" }}>
+          Interviewer? <Link to="/register">Complete profile</Link> then use Cognito below.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function PrivateRoute({ children }) {
-  return getToken() ? children : <Navigate to="/login" replace />;
+  if (getToken()) return children;
+  return <Navigate to={isCognitoEnabled() ? "/" : "/login"} replace />;
 }
 
 function AppRoutes() {
@@ -71,8 +110,19 @@ function AppRoutes() {
     <>
       <Nav />
       <Routes>
-        <Route path="/" element={<Navigate to={getToken() ? "/dashboard" : "/login"} />} />
-        <Route path="/login" element={<Login />} />
+        <Route
+          path="/"
+          element={
+            getToken() ? (
+              <Navigate to="/dashboard" replace />
+            ) : isCognitoEnabled() ? (
+              <HomeLanding />
+            ) : (
+              <Navigate to="/login" replace />
+            )
+          }
+        />
+        <Route path="/login" element={isCognitoEnabled() ? <Navigate to="/" replace /> : <Login />} />
         <Route path="/register" element={<Register />} />
         <Route path="/dashboard" element={<PrivateRoute><Dashboard /></PrivateRoute>} />
         <Route path="/search" element={<PrivateRoute><Search /></PrivateRoute>} />

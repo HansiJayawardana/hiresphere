@@ -27,6 +27,18 @@ def hash_pw(pw):
     return hashlib.sha256(pw.encode()).hexdigest()
 
 
+def _profile_with_token(user: dict) -> dict:
+    """API JWT carries DB role — Cognito ID tokens do not."""
+    profile = store.row_to_dict(user, include_private=True)
+    uid = str(profile.get("id") or user.get("pk") or user.get("id") or "")
+    if not uid:
+        return profile
+    role = profile.get("role") or "candidate"
+    email = profile.get("email") or ""
+    profile["token"] = create_token(uid, email, role)
+    return profile
+
+
 @app.route("/health/live")
 def liveness():
     return jsonify({"status": "ok", "service": "user-service", "storage": "dynamodb" if store._use_ddb() else "sqlite"})
@@ -56,7 +68,10 @@ def register():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
     notify("UserCreated", email=data["email"], name=data["full_name"])
-    token = create_token(user["id"], user["email"], user["role"])
+    uid = user.get("id") or user.get("pk")
+    if not uid:
+        return jsonify({"error": "Account record is missing id"}), 500
+    token = create_token(str(uid), user["email"], user["role"])
     return jsonify({"token": token, "user": store.row_to_dict(user, include_private=True)}), 201
 
 
@@ -66,8 +81,16 @@ def login():
     user = store.get_by_email(data.get("email", ""))
     if not user or user.get("password_hash") != hash_pw(data.get("password", "")):
         return jsonify({"error": "Invalid credentials"}), 401
-    token = create_token(user["id"], user["email"], user["role"])
-    return jsonify({"token": token, "user": store.row_to_dict(user, include_private=True)})
+    uid = user.get("id") or user.get("pk")
+    if not uid:
+        return jsonify({"error": "Account record is missing id; re-register or contact admin"}), 500
+    role = user.get("role") or "candidate"
+    email = user.get("email") or ""
+    try:
+        token = create_token(str(uid), email, role)
+        return jsonify({"token": token, "user": store.row_to_dict(user, include_private=True)})
+    except Exception as e:
+        return jsonify({"error": "Login failed", "detail": str(e)}), 500
 
 
 @app.route("/auth/cognito-sync", methods=["POST"])
@@ -81,26 +104,40 @@ def cognito_sync():
         return jsonify({"error": "sub and email required"}), 400
     user = store.get_by_id(sub) or store.get_by_email(email)
     if user:
-        return jsonify(store.row_to_dict(user, include_private=True))
-    user = store.create_user(
-        {
-            "email": email,
-            "role": role,
-            "full_name": data.get("full_name", email.split("@")[0]),
-            "domain": data.get("domain", ""),
-            "interview_types": data.get("interview_types", ["DSA"]),
-            "specialization_badges": data.get("specialization_badges", ["Verified"]),
-            "hourly_rate": float(data.get("hourly_rate", 0)),
-        },
-        "",
-    )
-    return jsonify(store.row_to_dict(user, include_private=True)), 201
+        uid = user.get("id") or user.get("pk")
+        if uid and role in ("candidate", "interviewer") and user.get("role") != role:
+            patch = {"role": role}
+            if role == "interviewer":
+                patch["is_verified"] = True
+                if not (user.get("domain") or "").strip():
+                    patch["domain"] = (data.get("domain") or "").strip() or "Backend"
+                if not float(user.get("hourly_rate") or 0):
+                    patch["hourly_rate"] = float(data.get("hourly_rate") or 100)
+            user = store.update_user(str(uid), patch) or user
+        return jsonify(_profile_with_token(user))
+    try:
+        user = store.create_user(
+            {
+                "id": sub,
+                "email": email,
+                "role": role,
+                "full_name": data.get("full_name", email.split("@")[0]),
+                "domain": data.get("domain", ""),
+                "interview_types": data.get("interview_types", ["DSA"]),
+                "specialization_badges": data.get("specialization_badges", ["Verified"]),
+                "hourly_rate": float(data.get("hourly_rate", 0)),
+            },
+            "",
+        )
+        return jsonify(_profile_with_token(user)), 201
+    except Exception as e:
+        return jsonify({"error": "Failed to create profile", "detail": str(e)}), 500
 
 
 @app.route("/users/me", methods=["GET"])
 @require_auth
 def me():
-    user = store.get_by_id(g.user["sub"])
+    user = store.get_by_id(g.user["sub"]) or store.get_by_email(g.user.get("email", ""))
     if not user:
         return jsonify({"error": "User not found"}), 404
     return jsonify(store.row_to_dict(user, include_private=True))
@@ -137,7 +174,7 @@ def search_interviewers():
         "max_rate": request.args.get("max_rate"),
         "min_rating": request.args.get("min_rating"),
         "badge": request.args.get("badge"),
-        "verified_only": request.args.get("verified_only", "true").lower() == "true",
+        "verified_only": request.args.get("verified_only", "false").lower() == "true",
     }
     page = max(1, int(request.args.get("page", 1)))
     per_page = min(50, int(request.args.get("per_page", 10)))

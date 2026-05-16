@@ -40,7 +40,7 @@ export default function Register() {
       }
       if (isCognitoEnabled()) {
         localStorage.setItem("hs_pending_role", form.role);
-        window.location.href = "/login";
+        window.location.href = "/";
         return;
       }
       await registerLocal(body);
@@ -54,6 +54,11 @@ export default function Register() {
     <div className="auth-box layout">
       <div className="card">
         <h2>Create account</h2>
+        {isCognitoEnabled() && (
+          <p className="muted">
+            Submit your role here first, then use <strong>Cognito Sign up</strong> on the home page. Use the same email in Cognito as below if you entered one (optional for role-only step).
+          </p>
+        )}
         {form.role === "interviewer" && (
           <p className="muted">
             Interviewer accounts are auto-marked ✓ Verified. Use a <strong>new email</strong>.

@@ -15,17 +15,31 @@ async function request(path, options = {}) {
   } catch {
     data = { raw: text };
   }
-  if (!res.ok) throw new Error(data.error || data.message || res.statusText);
+  if (!res.ok) {
+    let hint = "";
+    if (res.status === 500) {
+      hint = " Backend error — run STOP_WINDOWS.bat then START_WINDOWS.bat.";
+    } else if (res.status === 403) {
+      hint =
+        " You may be signed in as candidate — log out, choose Interviewer on the home page, then sign in again.";
+    }
+    throw new Error((data.error || data.message || res.statusText) + hint);
+  }
   return data;
 }
 
 export const api = {
   me: () => request("users/me"),
-  searchInterviewers: (q) => request(`users/search/interviewers?${new URLSearchParams(q)}`),
+  searchInterviewers: (q) =>
+    request(`users/search/interviewers?${new URLSearchParams(q)}`).then((data) => ({
+      ...data,
+      interviewers: data.interviewers || data.results || [],
+    })),
   slots: (id) => request(`availability/${id}`),
   packages: (id) => request(`packages/${id}`),
   book: (body) => request("bookings", { method: "POST", body: JSON.stringify(body) }),
-  bookings: () => request("bookings"),
+  bookings: () =>
+    request("bookings").then((data) => (Array.isArray(data) ? data : data.bookings || [])),
   acceptBooking: (id) => request(`bookings/${id}/accept`, { method: "POST" }),
   rejectBooking: (id) => request(`bookings/${id}/reject`, { method: "POST" }),
   addSlot: (body) => request("availability", { method: "POST", body: JSON.stringify(body) }),
